@@ -32,7 +32,7 @@ EMCC = emcc
 
 EMCC_CFLAGS = $(INCLUDE_FLAGS) -O3 -std=c++17 -Wno-ignored-attributes
 
-EMCC_LDFLAGS = --no-entry -s WASM_BIGINT=1 -s ALLOW_MEMORY_GROWTH=1 -s STANDALONE_WASM=1\
+EMCC_LDFLAGS = --no-entry -s WASM_BIGINT=1 -s ALLOW_MEMORY_GROWTH=1\
  -s ERROR_ON_UNDEFINED_SYMBOLS=0
 
 dist/wasm/mlc_wasm_runtime.bc: emcc/mlc_wasm_runtime.cc
