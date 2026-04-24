@@ -2,11 +2,12 @@
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from tvm import DataType, DataTypeCode, IRModule, relax, te, tirx, topi
 from tvm.relax.frontend import nn
 from tvm.runtime import Tensor
+from tvm.runtime import tensor as as_tensor
 
 from mlc_llm.loader import QuantizeMapping
 from mlc_llm.nn import MixtralExperts
@@ -22,6 +23,140 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_SEGMENTED_EMBEDDING_MAX_BUFFER_BYTES = 128 * 1024 * 1024
+
+
+@dataclass
+class SegmentedEmbeddingRange:
+    """A single row-major segment of a logical embedding table."""
+
+    index: int
+    row_start: int
+    row_end: int
+
+    @property
+    def row_count(self) -> int:
+        return self.row_end - self.row_start
+
+
+@dataclass
+class SegmentedGroupQuantizeEmbeddingSpec:
+    """Compile-time metadata describing how a quantized embedding can be segmented."""
+
+    target_max_buffer_bytes: int
+    bytes_per_row_weight: int
+    bytes_per_row_scale: int
+    bytes_per_row_total: int
+    max_rows_per_segment: int
+    num_segments: int
+    segments: List[SegmentedEmbeddingRange]
+
+    @staticmethod
+    def from_group_quantize_embedding(
+        num: int,
+        dim: int,
+        config: "GroupQuantize",
+        target_max_buffer_bytes: int = DEFAULT_SEGMENTED_EMBEDDING_MAX_BUFFER_BYTES,
+    ) -> "SegmentedGroupQuantizeEmbeddingSpec":
+        """Build a segmented embedding plan directly from quantized embedding dimensions."""
+        num_group = (dim + config.group_size - 1) // config.group_size
+        bytes_per_storage = DataType(config.storage_dtype).bits // 8
+        bytes_per_scale = DataType(config.model_dtype).bits // 8
+        bytes_per_row_weight = config.num_storage_per_group * num_group * bytes_per_storage
+        bytes_per_row_scale = num_group * bytes_per_scale
+        bytes_per_row_total = bytes_per_row_weight + bytes_per_row_scale
+        max_rows_per_segment = max(1, target_max_buffer_bytes // bytes_per_row_total)
+        segments: List[SegmentedEmbeddingRange] = []
+        row_start = 0
+        index = 0
+        while row_start < num:
+            row_end = min(num, row_start + max_rows_per_segment)
+            segments.append(
+                SegmentedEmbeddingRange(
+                    index=index,
+                    row_start=row_start,
+                    row_end=row_end,
+                )
+            )
+            row_start = row_end
+            index += 1
+        return SegmentedGroupQuantizeEmbeddingSpec(
+            target_max_buffer_bytes=target_max_buffer_bytes,
+            bytes_per_row_weight=bytes_per_row_weight,
+            bytes_per_row_scale=bytes_per_row_scale,
+            bytes_per_row_total=bytes_per_row_total,
+            max_rows_per_segment=max_rows_per_segment,
+            num_segments=len(segments),
+            segments=segments,
+        )
+
+    @staticmethod
+    def from_metadata(metadata: Dict[str, Any]) -> "SegmentedGroupQuantizeEmbeddingSpec":
+        """Create a spec from package metadata emitted by custom packaging."""
+        raw_segments = metadata.get("segments", [])
+        segments = [
+            SegmentedEmbeddingRange(
+                index=int(segment["index"]),
+                row_start=int(segment["row_start"]),
+                row_end=int(segment["row_end"]),
+            )
+            for segment in raw_segments
+        ]
+        return SegmentedGroupQuantizeEmbeddingSpec(
+            target_max_buffer_bytes=int(metadata["target_max_buffer_bytes"]),
+            bytes_per_row_weight=int(metadata["bytes_per_row_weight"]),
+            bytes_per_row_scale=int(metadata["bytes_per_row_scale"]),
+            bytes_per_row_total=int(metadata["bytes_per_row_total"]),
+            max_rows_per_segment=int(metadata["max_rows_per_segment"]),
+            num_segments=int(metadata["num_segments"]),
+            segments=segments,
+        )
+
+    def to_metadata(self) -> Dict[str, Any]:
+        """Serialize the spec to JSON-friendly metadata."""
+        return {
+            "target_max_buffer_bytes": self.target_max_buffer_bytes,
+            "bytes_per_row_weight": self.bytes_per_row_weight,
+            "bytes_per_row_scale": self.bytes_per_row_scale,
+            "bytes_per_row_total": self.bytes_per_row_total,
+            "max_rows_per_segment": self.max_rows_per_segment,
+            "num_segments": self.num_segments,
+            "segments": [
+                {
+                    "index": segment.index,
+                    "row_start": segment.row_start,
+                    "row_end": segment.row_end,
+                    "row_count": segment.row_count,
+                }
+                for segment in self.segments
+            ],
+        }
+
+
+class SegmentedGroupQuantizeEmbeddingShard(nn.Module):
+    """One physical `(q_weight, q_scale)` shard of a segmented embedding table."""
+
+    def __init__(
+        self,
+        row_count: int,
+        num_group: tirx.PrimExpr,
+        config: "GroupQuantize",
+    ):
+        self.q_weight = nn.Parameter(
+            (
+                row_count,
+                config.num_storage_per_group * num_group,
+            ),
+            config.storage_dtype,
+        )
+        self.q_scale = nn.Parameter(
+            (
+                row_count,
+                num_group,
+            ),
+            config.model_dtype,
+        )
 
 
 @dataclass
@@ -42,6 +177,7 @@ class GroupQuantize:  # pylint: disable=too-many-instance-attributes
     num_storage_per_group: int = 0
     max_int_value: int = 0
     tensor_parallel_shards: int = 0
+    symbol_values: Optional[Dict[str, int]] = None
 
     def __post_init__(self):
         assert self.kind == "group-quant"
@@ -131,12 +267,28 @@ class GroupQuantize:  # pylint: disable=too-many-instance-attributes
                     return GroupQuantizeLinear.from_linear(node, self.config)
                 if isinstance(node, nn.Embedding) and self.config.quantize_embedding:
                     weight_name = f"{name}.weight"
-                    self.quant_map.param_map[weight_name] = [
-                        f"{name}.q_weight",
-                        f"{name}.q_scale",
-                    ]
-                    self.quant_map.map_func[weight_name] = self.config.quantize_weight
-                    return GroupQuantizeEmbedding.from_embedding(node, self.config)
+                    quantized_embedding = GroupQuantizeEmbedding.from_embedding(node, self.config)
+                    if isinstance(quantized_embedding, SegmentedGroupQuantizeEmbedding):
+                        q_names = []
+                        for index in range(len(quantized_embedding.shards)):
+                            q_names.extend(
+                                [
+                                    f"{name}.shards.{index}.q_weight",
+                                    f"{name}.shards.{index}.q_scale",
+                                ]
+                            )
+                        self.quant_map.param_map[weight_name] = q_names
+                        self.quant_map.map_func[weight_name] = partial(
+                            self.config.quantize_weight_with_segments,
+                            spec=quantized_embedding.spec,
+                        )
+                    else:
+                        self.quant_map.param_map[weight_name] = [
+                            f"{name}.q_weight",
+                            f"{name}.q_scale",
+                        ]
+                        self.quant_map.map_func[weight_name] = self.config.quantize_weight
+                    return quantized_embedding
                 if isinstance(node, MixtralExperts):
                     weight_name = f"{name}.weight"
                     self.quant_map.param_map[weight_name] = [
@@ -151,6 +303,37 @@ class GroupQuantize:  # pylint: disable=too-many-instance-attributes
         mutator = _Mutator(self, quant_map)
         model = mutator.visit(name_prefix, model)
         return model
+
+    def _resolve_static_int(self, value: Any) -> Optional[int]:
+        if isinstance(value, int):
+            return value
+        symbol_name = None
+        if isinstance(value, str):
+            symbol_name = value
+        elif isinstance(value, tirx.Var):
+            symbol_name = value.name
+        if symbol_name is None or self.symbol_values is None:
+            return None
+        resolved = self.symbol_values.get(symbol_name)
+        return int(resolved) if isinstance(resolved, int) else None
+
+    def quantize_weight_with_segments(
+        self,
+        weight: Tensor,
+        spec: SegmentedGroupQuantizeEmbeddingSpec,
+    ) -> List[Tensor]:
+        q_weight, q_scale = self.quantize_weight(weight)
+        q_weight_np = q_weight.numpy()
+        q_scale_np = q_scale.numpy()
+        outputs: List[Tensor] = []
+        for segment in spec.segments:
+            outputs.append(
+                as_tensor(q_weight_np[segment.row_start : segment.row_end], device=weight.device)
+            )
+            outputs.append(
+                as_tensor(q_scale_np[segment.row_start : segment.row_end], device=weight.device)
+            )
+        return outputs
 
     def _dequantize(
         self,
@@ -483,7 +666,35 @@ class GroupQuantizeEmbedding(nn.Module):
             The group quantized GroupQuantizeEmbedding layer.
         """
         num, dim = embedding.weight.shape
-        return GroupQuantizeEmbedding(num, dim, config)
+        quantized_embedding = GroupQuantizeEmbedding(num, dim, config)
+        segmented_embedding_candidate = embedding.weight.attrs.get(
+            "segmented_embedding_candidate", None
+        )
+        if segmented_embedding_candidate is not None:
+            quantized_embedding.q_weight.attrs["segmented_embedding_candidate"] = {
+                **segmented_embedding_candidate,
+                "tensor_role": "q_weight",
+                "scale_param": "q_scale",
+            }
+            quantized_embedding.q_scale.attrs["segmented_embedding_candidate"] = {
+                **segmented_embedding_candidate,
+                "tensor_role": "q_scale",
+                "weight_param": "q_weight",
+            }
+            resolved_num = config._resolve_static_int(num)  # pylint: disable=protected-access
+            resolved_dim = config._resolve_static_int(dim)  # pylint: disable=protected-access
+            if resolved_num is not None and resolved_dim is not None:
+                spec = SegmentedGroupQuantizeEmbeddingSpec.from_group_quantize_embedding(
+                    num=resolved_num,
+                    dim=resolved_dim,
+                    config=config,
+                )
+                if spec.num_segments > 1:
+                    return SegmentedGroupQuantizeEmbedding.from_group_quantize_embedding(
+                        quantized_embedding,
+                        spec,
+                    )
+        return quantized_embedding
 
     def forward(self, x: nn.Tensor):  # pylint: disable=invalid-name
         """
@@ -556,6 +767,292 @@ class GroupQuantizeEmbedding(nn.Module):
         )
         w = nn.op.permute_dims(w)
         return nn.op.matmul(x, w, out_dtype="float32")
+
+
+class SegmentedGroupQuantizeEmbedding(nn.Module):
+    """A segmented variant of GroupQuantizeEmbedding.
+
+    The embedding lookup path is implemented as a row-partitioned gather:
+    every segment gathers all requested token rows locally, dequantizes those
+    rows, masks out tokens that do not belong to the segment, and contributes
+    its partial result to the final sum. This keeps each physical
+    `(q_weight, q_scale)` pair within the device storage-buffer limit while
+    preserving the logical embedding-table interface.
+    """
+
+    def __init__(
+        self,
+        num: Union[int, tirx.Var],
+        dim: int,
+        config: GroupQuantize,
+        spec: SegmentedGroupQuantizeEmbeddingSpec,
+    ):
+        self.num = num
+        self.dim = dim
+        self.config = config
+        self.spec = spec
+        num_group = tirx.ceildiv(dim, config.group_size)
+        self.shards = nn.ModuleList(
+            [
+                SegmentedGroupQuantizeEmbeddingShard(
+                    row_count=segment.row_count,
+                    num_group=num_group,
+                    config=config,
+                )
+                for segment in spec.segments
+            ]
+        )
+
+    @staticmethod
+    def _validate_spec(
+        num: Union[int, tirx.Var],
+        spec: SegmentedGroupQuantizeEmbeddingSpec,
+    ) -> None:
+        if spec.num_segments != len(spec.segments):
+            raise ValueError(
+                f"Segment count mismatch: spec.num_segments={spec.num_segments}, "
+                f"len(spec.segments)={len(spec.segments)}"
+            )
+        if not spec.segments:
+            raise ValueError("SegmentedGroupQuantizeEmbedding requires at least one segment.")
+        if spec.segments[0].row_start != 0:
+            raise ValueError("The first embedding segment must start at row 0.")
+        if isinstance(num, int) and spec.segments[-1].row_end != num:
+            raise ValueError(
+                f"The final embedding segment must end at row {num}, "
+                f"but ends at {spec.segments[-1].row_end}."
+            )
+        for prev, cur in zip(spec.segments, spec.segments[1:]):
+            if prev.row_end != cur.row_start:
+                raise ValueError(
+                    "Embedding segments must form a contiguous row partition. "
+                    f"Got gap/overlap between {prev} and {cur}."
+                )
+
+    @staticmethod
+    def from_group_quantize_embedding(
+        src: GroupQuantizeEmbedding,
+        spec: SegmentedGroupQuantizeEmbeddingSpec,
+    ) -> "SegmentedGroupQuantizeEmbedding":
+        """Construct a segmented embedding module from a regular quantized embedding.
+
+        This preserves the segmented parameter structure and annotates every
+        physical shard so packaging and runtime code can reason about the
+        row-partitioned layout.
+        """
+
+        SegmentedGroupQuantizeEmbedding._validate_spec(src.num, spec)
+        segmented_embedding = SegmentedGroupQuantizeEmbedding(
+            num=src.num,
+            dim=src.dim,
+            config=src.config,
+            spec=spec,
+        )
+        metadata = {
+            "type": "segmented_group_quantized_embedding",
+            "spec": spec.to_metadata(),
+        }
+        for index, shard in enumerate(segmented_embedding.shards):
+            shard.q_weight.attrs["segmented_embedding_shard"] = {
+                **metadata,
+                "tensor_role": "q_weight",
+                "segment_index": index,
+                "scale_param": f"shards.{index}.q_scale",
+            }
+            shard.q_scale.attrs["segmented_embedding_shard"] = {
+                **metadata,
+                "tensor_role": "q_scale",
+                "segment_index": index,
+                "weight_param": f"shards.{index}.q_weight",
+            }
+        return segmented_embedding
+
+    def segment_row_ranges(self) -> Sequence[Tuple[int, int]]:
+        """Return the `(row_start, row_end)` ranges for each segment."""
+        return [(segment.row_start, segment.row_end) for segment in self.spec.segments]
+
+    @staticmethod
+    def _fusion_barrier(x: nn.Tensor, name: str) -> nn.Tensor:
+        """Materialize an intermediate tensor so FuseOps does not merge all segments."""
+        return nn.Tensor(_expr=relax.BlockBuilder.current().emit_output(x._expr, name))
+
+    def _tree_sum_segment_outputs(self, segment_outputs: List[nn.Tensor]) -> nn.Tensor:
+        """Sum segment outputs in small fused groups to keep WebGPU binding counts low."""
+        level = 0
+        current = segment_outputs
+        while len(current) > 1:
+            next_level: List[nn.Tensor] = []
+            for index in range(0, len(current), 2):
+                if index + 1 == len(current):
+                    next_level.append(current[index])
+                    continue
+                partial = nn.op.add(
+                    current[index],
+                    current[index + 1],
+                    name=f"segment_sum_level_{level}_{index // 2}",
+                )
+                next_level.append(
+                    self._fusion_barrier(
+                        partial,
+                        name=f"segment_sum_level_{level}_{index // 2}_barrier",
+                    )
+                )
+            current = next_level
+            level += 1
+        return current[0]
+
+    def forward(self, x: nn.Tensor):  # pylint: disable=invalid-name
+        flat_x = x if x.ndim == 1 else nn.op.reshape(x, shape=[-1])  # pylint: disable=invalid-name
+        flat_x_i32 = nn.op.astype(flat_x, "int32")
+        segment_outputs: List[nn.Tensor] = []
+        for segment, shard in zip(self.spec.segments, self.shards):
+            lower_bound = nn.op.full(
+                flat_x.shape,
+                segment.row_start,
+                dtype="int32",
+                name=f"segment_{segment.index}_lower_bound",
+            )
+            upper_bound = nn.op.full(
+                flat_x.shape,
+                segment.row_end,
+                dtype="int32",
+                name=f"segment_{segment.index}_upper_bound",
+            )
+            in_lower_bound = nn.op.greater_equal(
+                flat_x_i32,
+                lower_bound,
+                name=f"segment_{segment.index}_in_lower_bound",
+            )
+            in_upper_bound = nn.op.less(
+                flat_x_i32,
+                upper_bound,
+                name=f"segment_{segment.index}_in_upper_bound",
+            )
+            false_mask = nn.op.full(
+                flat_x.shape,
+                0,
+                dtype="bool",
+                name=f"segment_{segment.index}_false_mask",
+            )
+            in_range = nn.op.where(
+                in_lower_bound,
+                in_upper_bound,
+                false_mask,
+                name=f"segment_{segment.index}_in_range",
+            )
+            local_ids_subtract = nn.op.subtract(
+                flat_x_i32,
+                lower_bound,
+                name=f"segment_{segment.index}_local_ids_subtract",
+            )
+            zero_ids = nn.op.zeros(flat_x.shape, dtype="int32")
+            local_ids_non_negative = nn.op.where(
+                nn.op.greater_equal(
+                    local_ids_subtract,
+                    zero_ids,
+                    name=f"segment_{segment.index}_local_ids_non_negative_mask",
+                ),
+                local_ids_subtract,
+                zero_ids,
+                name=f"segment_{segment.index}_local_ids_non_negative",
+            )
+            max_local_id = nn.op.full(
+                flat_x.shape,
+                segment.row_count - 1,
+                dtype="int32",
+                name=f"segment_{segment.index}_max_local_id",
+            )
+            local_row_count = nn.op.full(
+                flat_x.shape,
+                segment.row_count,
+                dtype="int32",
+                name=f"segment_{segment.index}_local_row_count",
+            )
+            local_ids = nn.op.where(
+                nn.op.less(
+                    local_ids_non_negative,
+                    local_row_count,
+                    name=f"segment_{segment.index}_local_ids_upper_mask",
+                ),
+                local_ids_non_negative,
+                max_local_id,
+                name=f"segment_{segment.index}_local_ids",
+            )
+            taken_q_weight = nn.op.take(
+                shard.q_weight,
+                local_ids,
+                axis=0,
+                name=f"segment_{segment.index}_take_q_weight",
+            )
+            taken_q_scale = nn.op.take(
+                shard.q_scale,
+                local_ids,
+                axis=0,
+                name=f"segment_{segment.index}_take_q_scale",
+            )
+            taken_dequantized = nn.op.tensor_expr_op(
+                lambda weight, scale: self.config._dequantize(  # pylint: disable=protected-access
+                    weight,
+                    scale,
+                    axis=-1,
+                    out_shape=[
+                        weight.shape[0],
+                        tirx.IntImm("int64", self.dim),
+                    ],
+                ),
+                name_hint=f"segment_{segment.index}_dequantize",
+                args=[taken_q_weight, taken_q_scale],
+            )
+            segment_mask = nn.op.astype(
+                in_range,
+                self.config.model_dtype,
+                name=f"segment_{segment.index}_segment_mask",
+            )
+            segment_mask = nn.op.unsqueeze(
+                segment_mask,
+                dim=-1,
+                name=f"segment_{segment.index}_segment_mask_unsqueeze",
+            )
+            masked_output = nn.op.multiply(
+                taken_dequantized,
+                segment_mask,
+                name=f"segment_{segment.index}_masked_output",
+            )
+            segment_outputs.append(
+                self._fusion_barrier(
+                    masked_output,
+                    name=f"segment_{segment.index}_masked_output_barrier",
+                )
+            )
+
+        combined = self._tree_sum_segment_outputs(segment_outputs)
+
+        if x.ndim == 1:
+            return self._fusion_barrier(combined, name="segmented_embedding_output_barrier")
+        reshaped = nn.op.reshape(combined, shape=[*x.shape, self.dim])
+        return self._fusion_barrier(reshaped, name="segmented_embedding_output_barrier")
+
+    def lm_head_forward(self, x: nn.Tensor):
+        segment_logits: List[nn.Tensor] = []
+        for segment, shard in zip(self.spec.segments, self.shards):
+            shard_weight = nn.op.tensor_expr_op(
+                lambda weight, scale: self.config._dequantize(  # pylint: disable=protected-access
+                    weight,
+                    scale,
+                    axis=-1,
+                    out_shape=[
+                        tirx.IntImm("int64", segment.row_count),
+                        tirx.IntImm("int64", self.dim),
+                    ],
+                ),
+                name_hint=f"segment_{segment.index}_lm_head_dequantize",
+                args=[shard.q_weight, shard.q_scale],
+            )
+            shard_weight = nn.op.permute_dims(shard_weight)
+            segment_logits.append(nn.op.matmul(x, shard_weight, out_dtype="float32"))
+        if len(segment_logits) == 1:
+            return segment_logits[0]
+        return nn.op.concat(segment_logits, dim=-1)
 
 
 class GroupQuantizeMixtralExperts(nn.Module):  # pylint: disable=too-many-instance-attributes

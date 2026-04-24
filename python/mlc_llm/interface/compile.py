@@ -121,7 +121,7 @@ def _compile(args: CompileArgs, model_config: ConfigBase):
         }
 
     def _get_param_metadata(name: str, param: nn.Parameter) -> Dict[str, Any]:
-        return {
+        metadata = {
             "name": name,
             # Record dynamic shape as -1 (e.g. vocab_size)
             "shape": [s if isinstance(s, int) else s.name for s in param.shape],
@@ -129,6 +129,13 @@ def _compile(args: CompileArgs, model_config: ConfigBase):
             "preprocs": param.attrs["preprocs"],
             "pipeline_stages": param.attrs.get("pipeline_stages", [0]),
         }
+        segmented_embedding_candidate = param.attrs.get("segmented_embedding_candidate", None)
+        if segmented_embedding_candidate is not None:
+            metadata["segmented_embedding_candidate"] = segmented_embedding_candidate
+        segmented_embedding_shard = param.attrs.get("segmented_embedding_shard", None)
+        if segmented_embedding_shard is not None:
+            metadata["segmented_embedding_shard"] = segmented_embedding_shard
+        return metadata
 
     logger.info("TOP LEVEL MODEL CONFIG BEFORE OVERRIDES: %s", str(model_config))
     _kwargs = getattr(model_config, "kwargs", {})

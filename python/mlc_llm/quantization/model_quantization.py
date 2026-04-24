@@ -49,6 +49,12 @@ def make_quantization_functions(  # pylint: disable=too-many-arguments, too-many
         model = _create_model(model_config)
         model.to(quantization.model_dtype)
         quant_map = QuantizeMapping({}, {})
+        symbol_values = {}
+        for attr_name in ("vocab_size",):
+            attr_value = getattr(model_config, attr_name, None)
+            if isinstance(attr_value, int):
+                symbol_values[attr_name] = attr_value
+        quantization.symbol_values = symbol_values or None
         if set_tensor_parallel_shards:
             if not hasattr(model_config, "tensor_parallel_shards"):
                 raise AttributeError(

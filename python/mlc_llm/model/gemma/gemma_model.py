@@ -94,6 +94,21 @@ class GemmaEmbedding(nn.Embedding):
     it can be shared with the final lm_head.
     """
 
+    def __init__(
+        self,
+        num: int | str | tirx.PrimExpr,
+        dim: int | str | tirx.PrimExpr,
+        dtype: str | None = None,
+    ):
+        super().__init__(num=num, dim=dim, dtype=dtype)
+        # Mark the shared embedding table so quantization and compile-time
+        # metadata can recognize it as the first segmented-embedding candidate.
+        self.weight.attrs["segmented_embedding_candidate"] = {
+            "type": "embedding_weight",
+            "row_axis": 0,
+            "shared_with_lm_head": True,
+        }
+
     def lm_head_forward(self, x: nn.Tensor):
         """The lm_head forwarding, which transposes the weight and multiplies
         with the input tensor.

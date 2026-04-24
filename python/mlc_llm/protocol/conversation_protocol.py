@@ -134,7 +134,8 @@ class Conversation(BaseModel):
         if len(separators) == 1:
             separators.append(separators[0])
 
-        if system_msg != "":
+        has_system_message = self.system_message != ""
+        if has_system_message:
             message_list.append(system_msg)
 
         for i, (role, content) in enumerate(self.messages):  # pylint: disable=not-an-iterable
@@ -150,7 +151,7 @@ class Conversation(BaseModel):
                 ""
                 # Do not append role prefix if this is the first message and there
                 # is already a system message
-                if (not self.add_role_after_system_message and system_msg != "" and i == 0)
+                if (not self.add_role_after_system_message and has_system_message and i == 0)
                 else self.roles[role] + self.role_content_sep
             )
             if isinstance(content, str):
