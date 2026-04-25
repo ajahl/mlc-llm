@@ -489,7 +489,8 @@ PRESET = {
             "kind": "webgpu",
             # WebGPU spec mandates maxComputeWorkgroupStorageSize = 16384,
             # but Chrome/Dawn commonly exposes 32768.  Keep 128 threads for
-            # KV-cache kernels; lower-thread configs fail KV-cache generation.
+            # KV-cache kernels; lower-thread configs fail KV-cache generation
+            # (e.g. _attention_prefill_ragged needs bdx=32 * num_warps=4 = 128).
             "max_num_threads": 128,
             "host": {
                 "kind": "llvm",

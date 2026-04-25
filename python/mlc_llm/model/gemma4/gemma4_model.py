@@ -195,30 +195,9 @@ class Gemma4TextConfig(ConfigBase):  # pylint: disable=too-many-instance-attribu
         value = rope_parameters.get(self.layer_type(layer_idx), {})
         if not isinstance(value, dict):
             return {}
-        # DIAGNOSTIC (2026-04-24, A5 + A6):
-        #
-        # A5 (applied): Previously set ``freq_dim_base = head_dim`` for
-        # partial-rotary layers. HF's _compute_default_rope_parameters uses
-        # ``dim = head_dim * partial_rotary_factor`` (= rotary_dim) as the
-        # frequency denominator:
-        #   ``inv_freq = 1/theta**(arange(0, dim, 2)/dim)``
-        # So the denominator should be rotary_dim, not head_dim. Dropping the
-        # freq_dim_base assignment causes ``rope_freq_gptj`` (or the default
-        # path) to use ``d_range`` (= rotary_dim) as the denominator.
-        #
-        # A6 (this diagnostic): the remap
-        #   if rope_type in ("default", "proportional"):
-        #       rope_type = "gptj"
-        # forces ``_rope`` in position_embedding.py to the gptj branch which
-        # rotates pairs [2i, 2i+1] with sin using ``d±1`` (GPT-J interleaved).
-        # BUT HF's ``apply_rotary_pos_emb`` uses ``rotate_half`` which is
-        # NeoX-style — pairs [d, d + rotary_dim/2] with sin using
-        # ``d ± rotary_dim/2``. Gemma 3/4 HF source uses the standard NeoX
-        # rotate_half. Remapping to ``gptj`` forces the WRONG rotation and
-        # sin pairing. Let the default branch handle it: keep the original
-        # rope_type. ``rope_freq_default`` matches the NeoX frequency formula
-        # (``d * 2 % d_range / d_range``), and the else branch of ``_rope``
-        # applies rotate_half. That matches HF.
+        # A5 + A6-a: no freq_dim_base injection, no rope_type remap. Routes
+        # "default"/"proportional" through rope_freq_default + NeoX rotate_half,
+        # matching HF reference for Gemma 4.
         result = dict(value)
         return result
 
