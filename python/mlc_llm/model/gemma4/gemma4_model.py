@@ -979,6 +979,15 @@ class Gemma4LanguageModel(nn.Module):  # pylint: disable=too-many-instance-attri
             rope_scale=1,
             rope_theta=self.rope_theta,
             dtype=self.dtype,
+            # Layer-sliding-window models need this plumbed through to BeginForward;
+            # the C++ paged_kv_cache previously hardcoded 1024 here, breaking any
+            # layer-sliding-window model with sliding_window != 1024 (e.g. Gemma 4 = 512).
+            # See GEMMA4_UPSTREAM_FIXES.md §6c for the L3b root-cause writeup.
+            layer_sliding_window_size=(
+                int(self.text_config.sliding_window_size)
+                if self.text_config.sliding_window_size
+                else 1024
+            ),
         )
 
     def get_default_spec(self):

@@ -38,6 +38,7 @@ class PagedKVCache(TVMPagedKVCache):  # pylint: disable=too-few-public-methods
         rope_ext_factors: Optional[List[int]] = None,
         layer_partition: Optional[List[int]] = None,
         enable_disaggregation: bool = False,
+        layer_sliding_window_size: int = 1024,
         name: str = "paged_kv_cache",
     ) -> "PagedKVCache":
         """The generic function of creating a multi-head attention PagedKVCache,
@@ -64,6 +65,7 @@ class PagedKVCache(TVMPagedKVCache):  # pylint: disable=too-few-public-methods
                         prefill_chunk_size,
                         page_size,
                         support_sliding_window,
+                        layer_sliding_window_size,
                     ]
                 ),
                 rx.ShapeExpr(layer_partition),
