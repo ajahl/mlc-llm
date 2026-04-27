@@ -9,7 +9,7 @@
 	url = https://github.com/google/googletest.git
 [submodule "3rdparty/tvm"]
 	path = 3rdparty/tvm
-	url = https://github.com/mlc-ai/relax.git
+	url = https://github.com/ajahl/mlc-llm.git
 [submodule "3rdparty/stb"]
 	path = 3rdparty/stb
 	url = https://github.com/nothings/stb.git
